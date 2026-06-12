@@ -1,0 +1,10 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+
+# Model weights are operator-staged, never committed (InsightFace ~/.insightface
+# cache, 6DRepNet checkpoint cache).

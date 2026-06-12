@@ -1,0 +1,51 @@
+# Runtime dependencies — pinned 1:1 with the operator's WSL .venv.
+#
+# Ported subset of Aivan-Dataset-Prepper/requirements.txt: ONLY the face-ID
+# (InsightFace/ArcFace antelopev2) + head-pose (6DRepNet) stack. Dropped from
+# the ADP set: mediapipe, Qwen/VL, OFIQ, audio (Gemma/silero), YOLO, OpenCLIP,
+# matplotlib, and the SSD Caffe face detector — Aivan-Identify detects + embeds
+# in one InsightFace app.get() call and needs none of them.
+
+# numpy pinned to 1.x — insightface's transitive stack (numba-free here, but
+# albumentations/scikit-image expect the 1.x ABI the ADP venv is built on).
+numpy==1.26.4
+opencv-python-headless==4.10.0.84
+Pillow==12.1.1
+
+# Head-pose estimation via 6DRepNet.
+# Install with --no-deps because sixdrepnet declares opencv-python (non-headless),
+# conflicting with our opencv-python-headless pin (same cv2 namespace; mixing
+# variants is unsafe), and pulls matplotlib/pandas/scipy that the predict path
+# never uses:
+#   pip install --no-deps sixdrepnet==0.1.6
+sixdrepnet==0.1.6
+
+# InsightFace identity embeddings (ArcFace antelopev2). onnxruntime-gpu (NOT cpu
+# onnxruntime) provides CUDAExecutionProvider — make_face_id_embedder() raises if
+# it's unavailable rather than silently falling back to a 50x-slower CPU run.
+# Install with --constraint requirements.txt so the numpy<2 line holds:
+#   pip install --constraint requirements.txt insightface onnxruntime-gpu
+# antelopev2 weights are operator-staged in InsightFace's ~/.insightface cache,
+# not pip (same policy as ADP).
+insightface==0.7.3
+onnxruntime-gpu==1.26.0
+onnx==1.21.0
+
+# insightface transitive deps — pinned for venv reproducibility.
+scikit-image==0.26.0
+scikit-learn==1.8.0
+albumentations==2.0.8
+albucore==0.0.24
+imageio==2.37.3
+tifffile==2026.3.3
+joblib==1.5.3
+threadpoolctl==3.6.0
+easydict==1.13
+prettytable==3.17.0
+Cython==3.2.4
+lazy-loader==0.5
+
+# torch + torchvision are operator-installed CUDA wheels (sixdrepnet's backend);
+# same policy as ADP. Recommended install (adjust cu128 to the operator's CUDA):
+#   pip install --extra-index-url https://download.pytorch.org/whl/cu128 \
+#               torch==2.7.1 torchvision==0.22.1

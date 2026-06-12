@@ -1,0 +1,21 @@
+[project]
+name = "aivan-identify"
+version = "0.1.0"
+description = "Sort photos by who is in them — pose-aware ArcFace identity clustering."
+requires-python = "==3.12.*"
+
+[tool.setuptools]
+# CLI-based sibling: library modules under modules/, entry-point scripts at repo root.
+packages = ["modules"]
+
+[tool.ruff]
+target-version = "py312"
+line-length = 88
+
+[tool.ruff.lint]
+# §0 P2 enforcement: BLE (blind-except) at error level — bare `except` and
+# `except Exception:` are forbidden in committed code. B = bugbear, E/F = core.
+select = ["E", "F", "BLE", "B"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
