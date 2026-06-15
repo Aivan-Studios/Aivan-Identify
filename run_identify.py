@@ -113,7 +113,10 @@ def main() -> None:
     n_filtered = 0
     n_pose_fail = 0
 
-    for photo in images:
+    n_total = len(images)
+    for idx, photo in enumerate(images, start=1):
+        if idx % 100 == 0 or idx == n_total:
+            print(f"[progress] {idx}/{n_total} photos…", file=sys.stderr)
         img = cv2.imread(str(photo), cv2.IMREAD_COLOR)
         if img is None:
             decode_failures.append(photo)
