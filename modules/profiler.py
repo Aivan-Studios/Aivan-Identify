@@ -13,9 +13,26 @@ pose). Only when the identity has no centroid in that bin do we fall back to the
 nearest centroid across its other bins (cross-pose), where the threshold's
 tolerance does the work.
 
-The clustering is greedy and order-dependent — adequate for the MVP; scan.py
-sorts inputs so runs are reproducible. A full distance-matrix agglomeration is a
-later option.
+Clustering runs in two passes. **Pass 1** is greedy and order-dependent: each
+face joins the nearest existing identity within threshold, else seeds a new one.
+Greedy alone fragments a single person across poses — when a face arrives in a
+pose bin the right identity has not populated yet, the only available comparison
+is the cross-pose fallback, whose larger drift can exceed the threshold and spawn
+a spurious parallel identity that then self-reinforces (every later same-pose
+frame joins the fragment cheaply). **Pass 2** repairs this with an agglomerative
+merge: any two identities whose profiles are within threshold are merged, using
+**same-bin** comparison over the pose bins they share (cross-pose min only when
+they share none). By merge time both identities carry rich multi-bin profiles, so
+two fragments of one person compare like-pose and collapse, while genuinely
+different people — well separated even at their nearest shared pose — stay apart.
+
+Both passes enforce a **co-occurrence veto**: a face never joins (and two
+identities never merge into) a cluster that already holds a face from the same
+photo. Two faces in one frame are necessarily different people, so this is a hard
+constraint, not a heuristic — it is what stops a crowd of low-quality background
+faces from chaining into a single junk identity during the merge pass.
+
+scan.py sorts inputs so runs are reproducible.
 """
 from __future__ import annotations
 
@@ -69,6 +86,16 @@ class _Identity:
             self._photo_seen.add(obs.photo_path)
             self._photo_paths.append(obs.photo_path)
 
+    def has_photo(self, photo_path: Path) -> bool:
+        """Whether this identity already holds a face from `photo_path`."""
+        return photo_path in self._photo_seen
+
+    def co_occurs_with(self, other: "_Identity") -> bool:
+        """Whether the two identities both appear in some common photo. Two faces
+        in one frame are necessarily different people, so a True here means they
+        must not be the same identity (the co-occurrence veto)."""
+        return not self._photo_seen.isdisjoint(other._photo_seen)
+
     def _centroid(self, vec_sum: np.ndarray) -> np.ndarray:
         norm = float(np.linalg.norm(vec_sum))
         # A bin sum of unit vectors is non-zero unless they perfectly cancel,
@@ -88,20 +115,97 @@ class _Identity:
             for s in self._bin_sum.values()
         )
 
+    def merge_distance(self, other: "_Identity") -> float:
+        """L2 distance between two identities for the agglomerative pass.
+
+        Mirrors `distance`'s like-pose preference: when the two share pose bins,
+        it is the min over those shared bins of their same-bin centroid distance
+        (the most reliable signal). Only when they share no pose bin does it fall
+        back to the cross-pose min over every centroid pair.
+        """
+        shared = self._bin_sum.keys() & other._bin_sum.keys()
+        if shared:
+            return min(
+                float(np.linalg.norm(
+                    self._centroid(self._bin_sum[pb])
+                    - other._centroid(other._bin_sum[pb])
+                ))
+                for pb in shared
+            )
+        return min(
+            float(np.linalg.norm(self._centroid(a) - other._centroid(b)))
+            for a in self._bin_sum.values()
+            for b in other._bin_sum.values()
+        )
+
+    def absorb(self, other: "_Identity") -> None:
+        """Fold `other`'s observations into this identity. Per-bin sums add
+        directly (each is a sum of unit vectors, so the combined sum's direction
+        is the combined mean); photos de-duplicate; the earliest first_index
+        wins to keep naming tie-breaks stable."""
+        for pose_bin, vec_sum in other._bin_sum.items():
+            prev = self._bin_sum.get(pose_bin)
+            self._bin_sum[pose_bin] = (
+                vec_sum.copy() if prev is None else prev + vec_sum
+            )
+        self.n_faces += other.n_faces
+        for path in other._photo_paths:
+            if path not in self._photo_seen:
+                self._photo_seen.add(path)
+                self._photo_paths.append(path)
+        self.first_index = min(self.first_index, other.first_index)
+
     @property
     def photo_paths(self) -> List[Path]:
         return self._photo_paths
 
 
+def _merge_identities(
+    identities: List[_Identity], match_threshold: float,
+) -> List[_Identity]:
+    """Agglomeratively merge identities whose profiles are within threshold.
+
+    Repeatedly finds the closest pair by `merge_distance` and folds one into the
+    other while that distance is within `match_threshold`; stops at the first
+    round with no in-threshold pair. Pairs that co-occur in any photo are vetoed
+    (two faces in one frame are different people) — this is what stops a crowd of
+    background extras from chaining into one junk identity. O(n^3) worst case, but
+    n is the cluster count (tens), not the face count. Mutates and returns a
+    reduced list.
+    """
+    merged = list(identities)
+    while len(merged) > 1:
+        best_pair: Tuple[int, int] | None = None
+        best_dist = float("inf")
+        for i in range(len(merged)):
+            for j in range(i + 1, len(merged)):
+                if merged[i].co_occurs_with(merged[j]):
+                    continue
+                d = merged[i].merge_distance(merged[j])
+                if d < best_dist:
+                    best_dist = d
+                    best_pair = (i, j)
+        if best_pair is None or best_dist > match_threshold:
+            break
+        i, j = best_pair
+        merged[i].absorb(merged[j])
+        del merged[j]
+    return merged
+
+
 def cluster_observations(
     observations: List[FaceObservation], match_threshold: float,
 ) -> List[Person]:
-    """Greedily cluster face observations into people.
+    """Cluster face observations into people (greedy pass + agglomerative merge).
 
-    For each face, find the nearest existing identity; if that distance is
-    within `match_threshold`, join it, else start a new identity. Identities are
-    then named `person_NNN` by descending photo count (most-photographed first;
-    first-seen order breaks ties), zero-padded to at least 3 digits.
+    Pass 1 (greedy): for each face, find the nearest existing identity; if that
+    distance is within `match_threshold`, join it, else start a new identity.
+    Pass 2 (merge): agglomeratively fold together identities whose profiles are
+    within `match_threshold` (same-bin comparison over shared poses), repairing
+    the pose-driven fragments greedy alone leaves behind. Both passes apply the
+    co-occurrence veto (faces sharing a photo are different people). Identities
+    are then named `person_NNN` by descending photo count (most-photographed
+    first; first-seen order breaks ties), zero-padded to at least 3 digits.
 
     Returns an empty list when there are no observations.
 
@@ -119,6 +223,10 @@ def cluster_observations(
         best: _Identity | None = None
         best_dist = float("inf")
         for ident in identities:
+            # Co-occurrence veto: an identity already holding a face from this
+            # photo is, by definition, a different person (two faces, one frame).
+            if ident.has_photo(obs.photo_path):
+                continue
             d = ident.distance(obs)
             if d < best_dist:
                 best_dist = d
@@ -129,6 +237,8 @@ def cluster_observations(
             fresh = _Identity(first_index=len(identities))
             fresh.add(obs)
             identities.append(fresh)
+
+    identities = _merge_identities(identities, match_threshold)
 
     # Name by descending photo count, then first-seen order for stability.
     ordered = sorted(

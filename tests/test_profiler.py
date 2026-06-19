@@ -89,6 +89,83 @@ def test_strict_threshold_splits_cross_pose_variant():
     assert len(people) == 3
 
 
+def _vec3(c0: float, c1: float, c2: float) -> np.ndarray:
+    """Unit vector with the given coefficients on e0, e1, e2."""
+    return _unit(c0 * _basis(0) + c1 * _basis(1) + c2 * _basis(2))
+
+
+def test_post_pass_merges_pose_fragmented_identity():
+    # Reproduces the real failure: one person split across poses by the greedy
+    # pass, then rejoined by the agglomerative merge.
+    #   aA  = front-view embedding (e0)
+    #   aF  = another front-view embedding ~0.86 from aA (same person, <1.10)
+    #   p   = a profile embedding 1.18 from aA (>1.10 → spawns a 2nd identity),
+    #         but only 0.73 from aF (so the aF face mis-routes to that 2nd id)
+    a_a = _basis(0)
+    a_f = _cos_vec(0.63, 1)            # ||a_f - a_a|| ≈ 0.86  (≤ 1.10)
+    p = _vec3(0.30, 0.70, 0.648)      # ||p - a_a|| ≈ 1.18 (> 1.10); ||p-a_f|| ≈ 0.73
+    assert np.linalg.norm(p - a_a) > 1.10
+    assert np.linalg.norm(p - a_f) < np.linalg.norm(a_f - a_a)  # a_f routes to p's id
+
+    # Order forces the greedy split: front, then profile (spawns id 2), then the
+    # front-variant lands on id 2 (nearer via cross-pose), then more front frames.
+    people = cluster_observations(
+        [
+            _obs("f1.jpg", a_a, FRONT),
+            _obs("prof.jpg", p, LEFT),
+            _obs("f2.jpg", a_f, FRONT),
+            _obs("f3.jpg", a_f, FRONT),
+        ],
+        match_threshold=1.10,
+    )
+
+    # Greedy alone would leave 2 identities sharing a FRONT bin 0.86 apart; the
+    # merge pass collapses them into one person holding every photo.
+    assert len(people) == 1
+    assert people[0].n_faces == 4
+    assert len(people[0].photo_paths) == 4
+
+
+def test_co_occurrence_veto_keeps_same_frame_faces_apart():
+    # Two faces in ONE photo with near-identical embeddings would merge on
+    # distance alone — but they share a frame, so they are different people and
+    # must land in two identities.
+    a = _basis(0)
+    a_twin = _cos_vec(0.999, 2)  # ~0.045 apart → well within threshold
+    people = cluster_observations(
+        [
+            _obs("frame.jpg", a, FRONT),
+            _obs("frame.jpg", a_twin, FRONT),
+        ],
+        match_threshold=1.10,
+    )
+    assert len(people) == 2
+
+
+def test_co_occurrence_veto_blocks_merge_of_co_occurring_clusters():
+    # Same fragmentation as test_post_pass_merges_* (id-1 = {front:a_a},
+    # id-2 = {left:p, front:a_f}, sharing a FRONT bin 0.86 apart → would merge).
+    # Here a shared frame puts a face in each, so the merge is vetoed → 2 people.
+    a_a = _basis(0)
+    a_f = _cos_vec(0.63, 1)            # ~0.86 from a_a
+    p = _vec3(0.30, 0.70, 0.648)      # 1.18 from a_a, 0.73 from a_f
+
+    people = cluster_observations(
+        [
+            _obs("f1.jpg", a_a, FRONT),      # id-1 seed
+            _obs("prof.jpg", p, LEFT),       # id-2 seed (profile)
+            _obs("f2.jpg", a_f, FRONT),      # routes to id-2 (nearer cross-pose)
+            _obs("f3.jpg", a_f, FRONT),      # grows id-2's FRONT centroid
+            _obs("shared.jpg", a_a, FRONT),  # nearest id-1 → id-1 gets shared.jpg
+            _obs("shared.jpg", a_f, FRONT),  # id-1 vetoed (same frame) → id-2
+        ],
+        match_threshold=1.10,
+    )
+    # Both identities now contain shared.jpg → co-occurrence vetoes the merge
+    # that test_post_pass_merges_pose_fragmented_identity relies on.
+    assert len(people) == 2
+
+
 def test_distance_prefers_same_pose_bin():
     # Identity has a FRONT centroid F (cos 0.95 → ~0.316 from the query) and a
     # LEFT centroid L (cos 0.999 → ~0.045 from the query). A query in the FRONT
