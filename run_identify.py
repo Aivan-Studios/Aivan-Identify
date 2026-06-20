@@ -34,6 +34,10 @@ from modules.pose_estimate import (  # noqa: E402
     make_head_pose_model,
     predict_head_pose,
 )
+from modules.identity_profile import (  # noqa: E402
+    build_person_profiles,
+    write_profiles,
+)
 from modules.profiler import FaceObservation, cluster_observations  # noqa: E402
 from modules.scan import scan_images  # noqa: E402
 from modules.sorter import link_people, link_unsorted  # noqa: E402
@@ -85,6 +89,37 @@ def _build_parser() -> argparse.ArgumentParser:
         choices=("symlink",),
         default="symlink",
         help="How to place photos into the sort folder (default & only: symlink).",
+    )
+    ap.add_argument(
+        "--emit-profile",
+        type=Path,
+        default=None,
+        metavar="PATH",
+        help=(
+            "Also write a reusable identity-profile roster (JSON) to PATH for "
+            "Aivan-Dataset-Prepper to match against. With --profile-name, emits "
+            "just the dominant person under that name; otherwise every clustered "
+            "person as person_NNN."
+        ),
+    )
+    ap.add_argument(
+        "--profile-name",
+        default=None,
+        metavar="NAME",
+        help=(
+            "Name for the emitted profile when the input is one person's photos: "
+            "the most-photographed identity is written as NAME (others dropped). "
+            "Only meaningful with --emit-profile."
+        ),
+    )
+    ap.add_argument(
+        "--include-raw",
+        action="store_true",
+        help=(
+            "In the emitted profile, include each pose bin's raw embedding "
+            "distribution (larger file), not just its centroid. "
+            "Only meaningful with --emit-profile."
+        ),
     )
     return ap
 
@@ -175,6 +210,29 @@ def main() -> None:
               f"{person.n_faces} face(s)")
     print(f"Linked {n_linked} photo-symlink(s) across person folders; "
           f"{n_unsorted} faceless photo(s) → _unsorted/.")
+
+    # Optional: emit a reusable identity-profile roster (the ADP contract).
+    if args.emit_profile is not None:
+        if not people:
+            print("[error] --emit-profile requested but no identities were "
+                  "clustered (no faces found).", file=sys.stderr)
+            raise SystemExit(1)
+        if args.profile_name:
+            # Single-person input: name the dominant (most-photographed) identity;
+            # people are already sorted by descending photo count.
+            names = {people[0].person_id: args.profile_name}
+        else:
+            names = {p.person_id: p.person_id for p in people}
+        profiles = build_person_profiles(
+            people, observations, names=names, include_raw=args.include_raw,
+        )
+        write_profiles(
+            args.emit_profile,
+            people=profiles,
+            match_threshold_hint=args.match_threshold,
+            include_raw=args.include_raw,
+        )
+        print(f"[emit] wrote {len(profiles)} profile(s) → {args.emit_profile}")
 
     # Surface decode failures loudly (§0 P2) — never a silent skip.
     if decode_failures:

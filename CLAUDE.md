@@ -13,7 +13,9 @@ computes an L2-normalized ArcFace (InsightFace antelopev2) identity embedding, a
 pose (6DRepNet yaw/pitch) to bin the embedding. It clusters faces into people using per-pose-bin
 identity embeddings and a single tunable L2-distance threshold, then **symlinks** each photo into
 `sort/<person_id>/` — group photos link into every matched person's folder. Faceless photos land in
-`sort/_unsorted/`. CLI-only today; a front end may come later.
+`sort/_unsorted/`. It can also **emit a reusable identity profile** (`--emit-profile`) — a JSON
+roster of per-pose-bin centroids that Aivan-Dataset-Prepper consumes to find that person in video
+(see "Identity-profile emit" below). CLI-only today; a front end may come later.
 
 ## Operating envelope (§6)
 
@@ -41,17 +43,39 @@ identity embeddings and a single tunable L2-distance threshold, then **symlinks*
 ## What does NOT bind this repo
 
 - §2 (backend/substrate/REST), §4 (frontend), §5.1–5.2 (App pytest/vitest hierarchies).
-- §2.7–2.9 / §5.3–5.4 `[Boundary]` rules are dormant: Aivan-Identify is self-contained. If it ever
-  invokes ADP as a subprocess (or vice versa), those sections activate and this file is amended.
+- §2.7–2.9 / §5.3–5.4 `[Boundary]` rules are dormant: Aivan-Identify is self-contained. The
+  identity-profile emit is a **uni-directional file handoff** (we write JSON, ADP reads it) — not a
+  runtime invocation — so the subprocess `[Boundary]` rules stay dormant. If either repo ever invokes
+  the other as a subprocess, those sections activate and this file is amended.
+
+## Identity-profile emit (ADP contract)
+
+Aivan-Identify is the **producer and schema owner** of the per-person *identity profile*: a JSON
+roster of per-pose-bin L2-normalized ArcFace centroids (`modules/identity_profile.py`, schema v1).
+ADP **consumes** profiles (`run_identify_clips.py --match-profile`) to extract a known person's clips
+from video; the brief is `Aivan-Dataset-Prepper/docs/coordination/identity-profile-emit.md`. The
+contract is uni-directional and file-based: we write, ADP reads + fail-loud validates the header
+(`embedder`/`embedding_dim`/`normalization`/`pose_vocab`/`schema_version`). We are **write-only** (no
+reader here).
+
+**Parity is guarded by a golden fixture**, not an import: `tests/fixtures/identity_profile_v1.json`
+is byte-identical to ADP's copy, and `tests/test_identity_profile.py` asserts our serializer
+reproduces it exactly. If either repo's serializer drifts, the fixture test fails on both sides.
 
 ## Relationship to ADP (§0 P1 drift note)
 
-The head-pose **bin vocabulary** (9 yaw × 7 pitch labels) and the InsightFace embedder config now
-exist in both ADP and here — an accepted parallel-definition, because the operator chose
-independence (own `.venv`, no runtime ADP dependency). Mitigation: `tests/test_drift.py` imports
-ADP's `modules/face/pose_estimate.py` via the `AIVAN_DP_REPO` env var and asserts bin parity,
-skipping cleanly when the var is unset. If the bins drift, that test fails loudly when both repos
-are present.
+Several definitions are now **parallel-defined** in both ADP and here — accepted, because the operator
+chose independence (own `.venv`, no runtime ADP dependency), each guarded so drift fails loudly:
+
+- The head-pose **bin vocabulary** (9 yaw × 7 pitch labels) and the InsightFace embedder config.
+  Mitigation: `tests/test_drift.py` imports ADP's `modules/face/pose_estimate.py` via the
+  `AIVAN_DP_REPO` env var and asserts bin parity, skipping cleanly when the var is unset.
+- The **identity-profile schema** + serializer (`modules/identity_profile.py`'s `PersonProfile` /
+  `write_profiles`, mirroring ADP's `modules/identity/profile.py`) and the **atomic-write** helper
+  (`modules/atomic_write.py`, mirroring ADP's). Mitigation: the byte-identical golden fixture above —
+  our `write_profiles` must keep reproducing it (same key order, `n = raw count or 1`, indent-2 JSON).
+
+If any of these drift, the corresponding test fails loudly when both repos are present.
 
 ## Concrete implementation choices
 
@@ -67,4 +91,7 @@ are present.
 
 ## Repo state
 
-Initial build. CLI MVP: `run_identify.py TARGET_DIR SORT_DIR [--match-threshold ...]`.
+CLI: `run_identify.py TARGET_DIR SORT_DIR [--match-threshold ...] [--emit-profile PATH
+[--profile-name NAME] [--include-raw]]`. Clustering is two-pass (greedy + agglomerative merge) with a
+co-occurrence veto (two faces in one frame are different people). Profile emit is producer-side of the
+ADP contract.

@@ -36,7 +36,7 @@ scan.py sorts inputs so runs are reproducible.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Dict, List, Tuple
 
@@ -57,11 +57,14 @@ class FaceObservation:
 
 @dataclass
 class Person:
-    """A clustered identity: a stable id and the (sorted, de-duplicated) photos
-    the person appears in."""
+    """A clustered identity: a stable id, the (sorted, de-duplicated) photos the
+    person appears in, and the indices (into the clustered observation list) of
+    the faces assigned to them — the latter lets a caller recover this person's
+    embeddings (e.g. to emit an identity profile)."""
     person_id: str
     photo_paths: List[Path]
     n_faces: int
+    member_indices: List[int] = field(default_factory=list)
 
 
 class _Identity:
@@ -74,14 +77,17 @@ class _Identity:
         self._bin_sum: Dict[PoseBin, np.ndarray] = {}
         self._photo_paths: List[Path] = []  # insertion-ordered, de-duplicated
         self._photo_seen: set[Path] = set()
+        self.member_indices: List[int] = []  # indices into the observation list
         self.n_faces = 0
 
-    def add(self, obs: FaceObservation) -> None:
+    def add(self, obs: FaceObservation, index: int | None = None) -> None:
         prev = self._bin_sum.get(obs.pose_bin)
         self._bin_sum[obs.pose_bin] = (
             obs.embedding.copy() if prev is None else prev + obs.embedding
         )
         self.n_faces += 1
+        if index is not None:
+            self.member_indices.append(index)
         if obs.photo_path not in self._photo_seen:
             self._photo_seen.add(obs.photo_path)
             self._photo_paths.append(obs.photo_path)
@@ -103,6 +109,12 @@ class _Identity:
         if norm < 1e-12:
             return vec_sum
         return (vec_sum / norm).astype(np.float32, copy=False)
+
+    def pose_bin_centroids(self) -> Dict[PoseBin, np.ndarray]:
+        """This identity's profile: the L2-normalized mean-direction vector per
+        occupied pose bin. The pose-bin identity embeddings an emitted profile
+        carries (and what `distance` compares against)."""
+        return {pb: self._centroid(s) for pb, s in self._bin_sum.items()}
 
     def distance(self, obs: FaceObservation) -> float:
         """L2 distance from this face to the identity. Same-bin centroid when
@@ -149,6 +161,7 @@ class _Identity:
                 vec_sum.copy() if prev is None else prev + vec_sum
             )
         self.n_faces += other.n_faces
+        self.member_indices.extend(other.member_indices)
         for path in other._photo_paths:
             if path not in self._photo_seen:
                 self._photo_seen.add(path)
@@ -219,7 +232,7 @@ def cluster_observations(
         )
 
     identities: List[_Identity] = []
-    for obs in observations:
+    for idx, obs in enumerate(observations):
         best: _Identity | None = None
         best_dist = float("inf")
         for ident in identities:
@@ -232,10 +245,10 @@ def cluster_observations(
                 best_dist = d
                 best = ident
         if best is not None and best_dist <= match_threshold:
-            best.add(obs)
+            best.add(obs, idx)
         else:
             fresh = _Identity(first_index=len(identities))
-            fresh.add(obs)
+            fresh.add(obs, idx)
             identities.append(fresh)
 
     identities = _merge_identities(identities, match_threshold)
@@ -252,6 +265,7 @@ def cluster_observations(
                 person_id=f"person_{rank:0{width}d}",
                 photo_paths=sorted(ident.photo_paths),
                 n_faces=ident.n_faces,
+                member_indices=list(ident.member_indices),
             )
         )
     return people
