@@ -38,6 +38,7 @@ from modules.identity_profile import (  # noqa: E402
     build_person_profiles,
     write_profiles,
 )
+from modules.overlay import draw_people  # noqa: E402
 from modules.profiler import FaceObservation, cluster_observations  # noqa: E402
 from modules.scan import scan_images  # noqa: E402
 from modules.sorter import link_people, link_unsorted  # noqa: E402
@@ -86,9 +87,26 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     ap.add_argument(
         "--link-mode",
-        choices=("symlink",),
-        default="symlink",
-        help="How to place photos into the sort folder (default & only: symlink).",
+        choices=("hardlink", "symlink"),
+        default="hardlink",
+        help=(
+            "How to place photos into the sort folder (default hardlink). "
+            "hardlink: real-file directory entries Windows can open over "
+            "\\\\wsl.localhost (needs SORT_DIR on the same filesystem as the "
+            "photos). symlink: cross-filesystem, but a Windows viewer cannot "
+            "follow the Linux target."
+        ),
+    )
+    ap.add_argument(
+        "--draw-bbox",
+        action="store_true",
+        help=(
+            "Instead of linking the original photo, write an annotated COPY into "
+            "each person's folder with that person's face boxed and labeled "
+            "person_NNN (a group photo gets a per-person box in each folder). "
+            "Slower and writes full-size copies; faceless photos still link to "
+            "_unsorted/."
+        ),
     )
     ap.add_argument(
         "--emit-profile",
@@ -194,8 +212,12 @@ def main() -> None:
 
     people = cluster_observations(observations, args.match_threshold)
 
-    n_linked = link_people(people, args.sort_dir)
-    n_unsorted = link_unsorted(faceless, args.sort_dir)
+    draw_failures: List[Path] = []
+    if args.draw_bbox:
+        n_linked, draw_failures = draw_people(people, observations, args.sort_dir)
+    else:
+        n_linked = link_people(people, args.sort_dir, link_mode=args.link_mode)
+    n_unsorted = link_unsorted(faceless, args.sort_dir, link_mode=args.link_mode)
 
     # Summary (stdout).
     print(f"\nScanned {len(images)} photo(s); embedded {n_faces} face(s).")
@@ -208,8 +230,12 @@ def main() -> None:
     for person in people:
         print(f"  {person.person_id}: {len(person.photo_paths)} photo(s), "
               f"{person.n_faces} face(s)")
-    print(f"Linked {n_linked} photo-symlink(s) across person folders; "
-          f"{n_unsorted} faceless photo(s) → _unsorted/.")
+    if args.draw_bbox:
+        print(f"Drew {n_linked} bbox-overlay copy(ies) across person folders; "
+              f"{n_unsorted} faceless photo(s) → _unsorted/.")
+    else:
+        print(f"Linked {n_linked} photo-{args.link_mode}(s) across person folders; "
+              f"{n_unsorted} faceless photo(s) → _unsorted/.")
 
     # Optional: emit a reusable identity-profile roster (the ADP contract).
     if args.emit_profile is not None:
@@ -239,6 +265,11 @@ def main() -> None:
         print(f"\n[error] {len(decode_failures)} photo(s) could not be decoded:",
               file=sys.stderr)
         for p in decode_failures:
+            print(f"  {p}", file=sys.stderr)
+    if draw_failures:
+        print(f"\n[error] {len(draw_failures)} photo(s) could not be re-read for "
+              "--draw-bbox overlay:", file=sys.stderr)
+        for p in draw_failures:
             print(f"  {p}", file=sys.stderr)
 
 

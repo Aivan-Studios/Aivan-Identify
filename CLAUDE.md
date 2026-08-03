@@ -11,8 +11,9 @@ and does not invoke or get invoked by another repo at runtime (it *ports* code f
 Sorts a `target` folder of photos by *who is in them*. For each photo it detects every face,
 computes an L2-normalized ArcFace (InsightFace antelopev2) identity embedding, and estimates head
 pose (6DRepNet yaw/pitch) to bin the embedding. It clusters faces into people using per-pose-bin
-identity embeddings and a single tunable L2-distance threshold, then **symlinks** each photo into
-`sort/<person_id>/` — group photos link into every matched person's folder. Faceless photos land in
+identity embeddings and a single tunable L2-distance threshold, then **links** each photo into
+`sort/<person_id>/` (hardlink by default — Windows can open those over `\\wsl.localhost`; symlink
+optional) — group photos link into every matched person's folder. Faceless photos land in
 `sort/_unsorted/`. It can also **emit a reusable identity profile** (`--emit-profile`) — a JSON
 roster of per-pose-bin centroids that Aivan-Dataset-Prepper consumes to find that person in video
 (see "Identity-profile emit" below). CLI-only today; a front end may come later.
@@ -37,8 +38,8 @@ roster of per-pose-bin centroids that Aivan-Dataset-Prepper consumes to find tha
   are ports). Layered entry-point structure: thin `run_identify.py` → in-script runner →
   per-concern modules.
 - **§3 Filesystem layout** — this CLAUDE.md is SoT for the output shape: `sort/<person_id>/` holds
-  symlinks; `sort/_unsorted/` holds faceless photos. `<person_id>` is `person_NNN`, numbered by
-  descending photo count.
+  links (hardlink default, symlink optional); `sort/_unsorted/` holds faceless photos. `<person_id>`
+  is `person_NNN`, numbered by descending photo count.
 
 ## What does NOT bind this repo
 
@@ -82,7 +83,10 @@ If any of these drift, the corresponding test fails loudly when both repos are p
 - **Lint:** Ruff with `E`, `F`, `BLE`, `B` at error level (config in `pyproject.toml`). Bare
   `except` / `except Exception:` are forbidden in committed code (§0 P2).
 - **Test runner:** pytest (config in `pyproject.toml`).
-- **Sort action:** symlink only (`--link-mode symlink`). Copy/move may be added later.
+- **Sort action:** `--link-mode hardlink` (default) or `symlink`. Hardlink is the default because a
+  Windows viewer over `\\wsl.localhost` opens hardlinks as real files but cannot follow a WSL
+  symlink's Linux target; hardlink requires SORT_DIR on the same filesystem as the photos (fail-loud
+  otherwise). Copy/move may be added later.
 - **Match threshold:** `--match-threshold` is the max L2 distance between L2-normalized embeddings
   for "same person" (default 1.10 ≈ cosine 0.40). For unit vectors `||a-b||² = 2(1 - cos)`.
 - **Dependency pinning:** runtime deps in `requirements.txt` (ported subset of ADP's pins, 1:1 with
@@ -91,7 +95,74 @@ If any of these drift, the corresponding test fails loudly when both repos are p
 
 ## Repo state
 
-CLI: `run_identify.py TARGET_DIR SORT_DIR [--match-threshold ...] [--emit-profile PATH
-[--profile-name NAME] [--include-raw]]`. Clustering is two-pass (greedy + agglomerative merge) with a
+CLI: `run_identify.py TARGET_DIR SORT_DIR [--match-threshold ...] [--link-mode hardlink|symlink]
+[--draw-bbox] [--emit-profile PATH [--profile-name NAME] [--include-raw]]`. `--draw-bbox` writes
+annotated per-person copies (face boxed + labeled) instead of links. Clustering is two-pass (greedy +
+agglomerative merge) with a
 co-occurrence veto (two faces in one frame are different people). Profile emit is producer-side of the
 ADP contract.
+
+
+---
+
+## TD coordination
+
+This repo's developer Claude participates in the Aivan-Studios Technical-Director coordination
+protocol. **Boundary rule — dev Claudes own depth, the TD owns the seams:** do single-repo
+internal work yourself; involve the TD whenever a change touches a *cross-repo contract surface*
+— a §2.7 manifest schema, a §2.8 parallel-defined symbol, a §2.9 sibling CLI flag/default, an
+HTTP request/response shape (§2.3), or a §3 shared on-disk layout. Policy SoT:
+`~/dev/Aivan-Technical-Director/coordination/TD-ENGAGEMENT.md`.
+
+**When the TD messages you.** If a line like `[TD] inbox msg <id>: …` appears at your prompt:
+
+1. Read the referenced JSON at
+   `~/dev/Aivan-Technical-Director/coordination/mailbox/<your-session>/inbox/<id>.json`.
+2. Act per its `type`: `task` → do the work; `question` → answer; `status_request` → report
+   your current state; `notice` → FYI, no action.
+3. If `expects_reply` is true, reply with the **reply writer** — do NOT hand-author JSON:
+   ```
+   ~/dev/Aivan-Technical-Director/coordination/bin/td-coord.sh reply <id> \
+       --status <ack|working|done|blocked|answer> --body-file <your-body.md> [--artifact P ...]
+   ```
+   It reads the original message to fill `from`/`to`, stamps `id`/`schema_version`/`created`,
+   auto-increments the `-reply-NN` suffix for follow-up updates on the same message, validates, and
+   atomic-writes to the correct `outbox/`. You supply only `--status` + the body (`--body "…"` for a
+   one-liner). No need to open the schema. (Hand-writing the JSON still works, but there's no reason to.)
+4. Set `status` honestly: `ack` (starting) · `working` (interim, *still moving on my own*) ·
+   `done` · `blocked` · `answer`. **Use `blocked` — not `working` — the moment you are holding /
+   cannot proceed until the TD decides or unblocks you** (put the exact ask + what you're holding
+   in `body`). This matters: a `blocked` reply RINGS the TD (its watcher fires on it, same as an
+   escalation); a `working` reply does NOT — it reads as "grinding, expect `done`." If you label
+   a wait as `working`, the TD will assume forward progress and you'll both deadlock. A `blocked`
+   with a real reason beats a silent stall.
+
+**Voice — write for whoever is actually reading.** Check the inbound message's `from`:
+- **`from: operator`** → a human (Ville) is reading your words in a chat window. **Talk to him like a
+  person.** Lead with the answer to what he asked, in plain language. Do **not** narrate the machinery:
+  no "I wrote the reply to the outbox," no "msg 017 / status: done," no field or schema talk. He doesn't
+  know a mailbox exists and shouldn't have to — "Sent the scope reply to msg 017's outbox" is like
+  answering a question with "I've vibrated your eardrum": narrate the point, not the transport. You still
+  write the structured outbox JSON exactly as always (that's the machine record) — just keep it out of
+  your human-visible sentences.
+- **`from: TD`** → the TD speaks protocol; message-ids and status words are fine and useful.
+
+**When YOU need the TD** (your change crosses a contract surface, or you're blocked on another
+repo): *stop before altering the shared surface.* Write an `escalation` message
+(`message.schema.json`, `type: "escalation"`, `from`: your session, `to`: `TD`) to the TD inbox
+`~/dev/Aivan-Technical-Director/coordination/mailbox/aivan_technical_director/inbox/<stamp>-<your-session>-NNN.json`
+(atomic `.tmp`→`mv`). **The durable file IS the delivery — do NOT `send-keys` the TD's prompt;**
+its inbox watcher picks the file up. Then poll the TD outbox for the reply. Full flow + the
+when-to-escalate test: `~/dev/Aivan-Technical-Director/coordination/README.md` and
+`TD-ENGAGEMENT.md`.
+
+**Housekeeping — compact at issue close.** When the TD tells you an issue/task you worked on is
+**closed** (its close-out notice will say so), that finished-issue context can be SHED so it doesn't
+accumulate. You **cannot self-invoke `/compact`** (it's a user-initiated CLI command) — so in your
+reply just **signal**: say *"clear to compact — no follow-up"* if you're moving on, or *"keep
+context — <the related follow-up>"* if a related task is likely. The TD performs the actual
+`/compact` via send-keys (the operator keystroke channel). Safe either way: a compacted session
+re-onboards to coordination automatically on the next nudge (the doorbell makes you re-read this
+CLAUDE.md).
+
+Never invent fields — the two schemas are the contract.

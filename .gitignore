@@ -8,3 +8,11 @@ __pycache__/
 
 # Model weights are operator-staged, never committed (InsightFace ~/.insightface
 # cache, 6DRepNet checkpoint cache).
+
+# Local test data + sort output (operator-staged, never committed)
+Test set/
+test set */
+*- sorted/
+
+# 881MB of extracted stills — data, not source (2026-08-03)
+New folder/
